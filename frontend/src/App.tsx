@@ -1,38 +1,190 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, lazy, Suspense } from 'react';
 
 import './App.css';
 import LandingPage from './components/LandingPage';
 import DocsPage from './components/DocsPage';
-import CreateCommitmentWizard from './components/CreateCommitmentWizard';
-import ReputationDashboard from './components/ReputationDashboard';
+import PaymentPactFlows from './components/PaymentPactFlows';
+import RemoteErrorBoundary from './components/RemoteErrorBoundary';
 import FreighterInstallModal from './components/FreighterInstallModal';
 import WalletConnectButton from './components/WalletConnectButton';
+import DecryptTermsModal from './components/DecryptTermsModal';
+import {
+  ExperimentalFeatureErrorNotice,
+  ExperimentalFeatureGate,
+} from './components/ExperimentalFeature';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { experimentalFeatures, retireMeshServiceWorker } from './lib/experimentalFeatures';
 import { useCommitments } from './hooks/useCommitments';
+import { fetchEncryptedTerms, fetchCommitmentById } from './lib/api';
 import type { Commitment, CommitmentStatus } from './lib/api';
 import { useWallet } from './context/WalletContext';
-import { Menu, X, User } from 'lucide-react';
+import { wsClient } from './lib/wsClient';
+import type { WalletProvider } from './lib/wallet';
+import {
+  submitAttest,
+  submitDispute,
+  submitResolve,
+  submitInitRegistry,
+} from './lib/sorobanTxHelpers';
+import { ThemeToggle } from './components/ThemeToggle';
+import { IndexerModeToggle, useIndexerMode } from './context/IndexerModeContext';
+import { Menu, X, User, Lock } from 'lucide-react';
+import { SentryErrorBoundary } from './components/SentryErrorBoundary';
+import DeviceAuthorityPanel from './components/DeviceAuthorityPanel';
+import { DisputeRefundJourneyPanel, PactsDemoMode, parseDemoRoute, type DemoRole } from './features/pacts';
+import { fetchArbitrator } from './lib/soroban';
 
-function renderCommitmentItem(commitment: Commitment) {
+interface CommitmentItemProps {
+  commitment: Commitment;
+  connectedAddress: string | null;
+  provider: WalletProvider | null;
+}
+
+function CommitmentItem({ commitment, connectedAddress, provider }: CommitmentItemProps) {
+  const [showDecryptModal, setShowDecryptModal] = useState(false);
+  const [ciphertext, setCiphertext] = useState<string | null>(null);
+  const [loadingCiphertext, setLoadingCiphertext] = useState(false);
+
+  const handleDecryptClick = async () => {
+    if (ciphertext) {
+      setShowDecryptModal(true);
+      return;
+    }
+    setLoadingCiphertext(true);
+    try {
+      const res = await fetchEncryptedTerms(String(commitment.id));
+      setCiphertext(res.ciphertext);
+      setShowDecryptModal(true);
+    } catch (err) {
+      console.error('[CommitmentItem] Failed to fetch ciphertext:', err);
+    } finally {
+      setLoadingCiphertext(false);
+    }
+  };
+
   return (
-    <div className="commitment-item" key={commitment.id}>
-      <div className="commitment-avatar" style={{ background: '#e8e4f3', color: '#5b4d8a' }}>
-        {commitment.issuer.charAt(0)}
-      </div>
-      <div className="commitment-info">
-        <div className="commitment-id">Commitment #{commitment.id}</div>
-        <div className="commitment-parties">
-          {commitment.issuer} &rarr; {commitment.counterparty}
+    <>
+      <div className="commitment-item" key={commitment.id}>
+        <div className="commitment-avatar" style={{ background: '#e8e4f3', color: '#5b4d8a' }}>
+          {commitment.issuer.charAt(0)}
         </div>
-        <div className="commitment-due">
-          {new Date(commitment.due_at * 1000).toLocaleDateString()}
+        <div className="commitment-info">
+          <div
+            className="commitment-id"
+            style={{ display: 'flex', alignItems: 'center', gap: '6px' }}
+          >
+            Commitment #{commitment.id}
+            {commitment.encrypted && (
+              <span
+                title="Terms are end-to-end encrypted"
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '3px',
+                  fontSize: '10px',
+                  fontWeight: '700',
+                  color: '#4f46e5',
+                  background: '#eef2ff',
+                  padding: '1px 6px',
+                  borderRadius: '100px',
+                  border: '1px solid #a5b4fc',
+                }}
+              >
+                <Lock size={9} /> E2E Encrypted
+              </span>
+            )}
+          </div>
+          <div className="commitment-parties">
+            {commitment.issuer} &rarr; {commitment.counterparty}
+          </div>
+          <div className="commitment-due">
+            {new Date(commitment.due_at * 1000).toLocaleDateString()}
+          </div>
+        </div>
+        <div
+          className="commitment-status"
+          style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '6px' }}
+        >
+          <span className={`badge ${commitment.status.toLowerCase()}`}>
+            <span className="badge-dot"></span>
+            {commitment.status}
+          </span>
+          {commitment.encrypted && (
+            <button
+              type="button"
+              id={`decrypt-btn-${commitment.id}`}
+              onClick={handleDecryptClick}
+              disabled={loadingCiphertext}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '4px',
+                fontSize: '11px',
+                fontWeight: '700',
+                color: '#4f46e5',
+                background: '#eef2ff',
+                border: '1px solid #a5b4fc',
+                borderRadius: '6px',
+                padding: '3px 8px',
+                cursor: loadingCiphertext ? 'wait' : 'pointer',
+              }}
+            >
+              <Lock size={10} />
+              {loadingCiphertext ? 'Loading…' : 'Decrypt Terms'}
+            </button>
+          )}
         </div>
       </div>
-      <div className="commitment-status">
-        <span className={`badge ${commitment.status.toLowerCase()}`}>
-          <span className="badge-dot"></span>
-          {commitment.status}
-        </span>
+
+      {showDecryptModal && ciphertext && connectedAddress && (
+        <DecryptTermsModal
+          commitmentId={commitment.id}
+          ciphertext={ciphertext}
+          issuerAddress={commitment.issuer}
+          counterpartyAddress={commitment.counterparty}
+          viewerAddress={connectedAddress}
+          isFreighter={provider === 'freighter'}
+          onClose={() => setShowDecryptModal(false)}
+        />
+      )}
+    </>
+  );
+}
+
+function renderCommitmentItem(
+  commitment: Commitment,
+  connectedAddress: string | null,
+  provider: WalletProvider | null,
+) {
+  return (
+    <CommitmentItem
+      key={commitment.id}
+      commitment={commitment}
+      connectedAddress={connectedAddress}
+      provider={provider}
+    />
+  );
+}
+
+function LocalIndexerNotice() {
+  const { mode, syncState, lastError, retentionGapDetected } = useIndexerMode();
+  if (mode !== 'local') return null;
+
+  if (syncState === 'error') {
+    return (
+      <div className="inline-alert warning">
+        Local Indexer error: {lastError ?? 'unknown error'}. Switch back to Cloud Indexer if this
+        persists.
       </div>
+    );
+  }
+
+  return (
+    <div className="inline-alert info">
+      Local Indexer is active — commitments are read directly from Soroban RPC via this browser's
+      IndexedDB, bypassing the backend.
+      {retentionGapDetected &&
+        " Some older history may be missing (outside the RPC provider's event retention window) — switch to Cloud Indexer for full history."}
     </div>
   );
 }
@@ -44,16 +196,120 @@ function InlineWalletError() {
   ) : null;
 }
 
+// Loaded at runtime from independently compiled/deployed remotes over Module Federation, not
+// bundled into the host — see vite.config.ts `remotes` and docs/module-federation.md.
+const CreateCommitmentWizard = lazy(() => import('wizard/CreateCommitmentWizard'));
+const ReputationDashboard = lazy(() => import('dashboard/ReputationDashboard'));
+
+// Experimental entrypoints (Issue #401): mesh, optimistic rollup, and the CRDT
+// sync bridge are disabled by default (see lib/experimentalFeatures.ts) and
+// must not be part of the payment shell's startup graph. They are therefore
+// only ever reached through these lazy imports, and only rendered when their
+// explicit opt-in flag is on — a disabled feature loads no module, starts no
+// worker/service worker/interval, and shows an explicit disabled notice at
+// its entrypoint instead.
+const MeshNetworkMonitor = lazy(() =>
+  import('./components/MeshNetworkMonitor').then((m) => ({ default: m.MeshNetworkMonitor })),
+);
+const RollupStatusPanel = lazy(() => import('./components/RollupStatusPanel'));
+const ExperimentalSyncCache = lazy(() => import('./components/ExperimentalSyncCache'));
+
+function RemoteFallback({ label }: { label: string }) {
+  return <div className="inline-alert info">Loading {label}…</div>;
+}
+
 export default function App() {
+  const wallet = useWallet();
+  // Experimental CRDT sync bridge (Issue #401): mounted only when explicitly
+  // enabled, via a lazy chunk, so production-default builds never load the
+  // Yjs/IndexedDB/BroadcastChannel/WebRTC stack at startup. When enabled,
+  // WebRTC peer sync still needs a wallet that can sign an arbitrary message
+  // to attest its session key (SEP-53 `signMessage`) — today that's Freighter
+  // only, same gating the encryption flow already uses; wallet-disconnected
+  // (address null) keeps the offline cache bridge without peer sync.
+  // The bridge sits behind its own error boundary: Suspense alone does not
+  // catch a rejected lazy chunk, and without a local boundary that failure
+  // would reach the app-level boundary and replace/unmount the whole shell
+  // (landing, docs, payments) — the opposite of the isolation this flag is
+  // meant to provide. A rejected lazy import is cached, so the contained
+  // notice offers a page reload rather than an in-place retry.
+  const syncCacheBridge = experimentalFeatures.crdtBridge ? (
+    <ErrorBoundary
+      fallback={({ error }) => (
+        <ExperimentalFeatureErrorNotice
+          feature="crdtBridge"
+          loadingLabel="CRDT sync bridge"
+          error={error}
+        />
+      )}
+    >
+      <Suspense fallback={null}>
+        <ExperimentalSyncCache address={wallet.provider === 'freighter' ? wallet.address : null} />
+      </Suspense>
+    </ErrorBoundary>
+  ) : null;
+
   const [activePage, setActivePage] = useState('landing');
   const [commitmentStatus, setCommitmentStatus] = useState<CommitmentStatus>();
   const [reputationAddress, setReputationAddress] = useState(
-    'GAJKUMA6V4MJKQPFM4MXNMWQZX3CTMK2KMMCSZQPK5JXBZWBZM7S4C',
+    'GBY54VG5G4A7DC4D6YJ6GHD4X4QW2AR43JLYZ2QVWSHKACWK3BLDR5IX',
   );
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState<boolean>(false);
+  const [demoRole, setDemoRole] = useState<DemoRole>('buyer');
+
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  // ── PAGE: Get Commitment (id lookup) ──────────────────────────────────────
+  const [lookupResult, setLookupResult] = useState<Commitment | null>(null);
+  const [lookupError, setLookupError] = useState<string | null>(null);
+  const [lookupLoading, setLookupLoading] = useState(false);
+
+  const handleLookup = async () => {
+    const raw = (document.getElementById('lookup-id') as HTMLInputElement)?.value?.trim();
+    let id: string;
+    try {
+      id = formatOnChainId(raw ?? '');
+    } catch {
+      setLookupError('Enter a valid commitment id.');
+      setLookupResult(null);
+      return;
+    }
+
+    setLookupLoading(true);
+    setLookupError(null);
+    setLookupResult(null);
+    try {
+      const commitment = await fetchCommitmentById(id);
+      if (!commitment) {
+        setLookupError(`No commitment found with id ${id}.`);
+      } else {
+        setLookupResult(commitment);
+      }
+    } catch (err) {
+      setLookupError(err instanceof Error ? err.message : 'Lookup failed.');
+    } finally {
+      setLookupLoading(false);
+    }
+  };
+
+  const handleGenericSubmit = async (actionName: string, actionFn: () => Promise<any>) => {
+    if (!wallet.address || !wallet.provider) {
+      alert('Please connect your wallet first.');
+      return;
+    }
+    setIsSubmitting(true);
+    try {
+      await actionFn();
+      alert(`${actionName} successful!`);
+    } catch (e: any) {
+      console.error(e);
+      alert(`Error during ${actionName}: ${e.message}`);
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
 
   const commitmentsQuery = useCommitments(commitmentStatus ? { status: commitmentStatus } : {});
-  const wallet = useWallet();
 
   const handleNavigateReputation = (addr: string) => {
     setReputationAddress(addr);
@@ -71,9 +327,22 @@ export default function App() {
     }
   };
 
+  const handleNavigateDemo = (role: DemoRole) => {
+    setDemoRole(role);
+    setActivePage('demo');
+    setIsMobileMenuOpen(false);
+    window.history.pushState({}, '', `/demo/pacts/${role}`);
+  };
+
   useEffect(() => {
     const handleUrlChange = () => {
       const path = window.location.pathname;
+      const demoRoleFromPath = parseDemoRoute(path);
+      if (demoRoleFromPath) {
+        setDemoRole(demoRoleFromPath);
+        setActivePage('demo');
+        return;
+      }
       if (path.startsWith('/reputation/')) {
         const addr = path.replace('/reputation/', '').trim();
         if (addr) {
@@ -81,33 +350,75 @@ export default function App() {
           setActivePage('reputation');
         }
       }
+      if (path === '/design/payment-pacts') {
+        setActivePage('mobile-flows');
+      }
     };
 
     handleUrlChange();
     window.addEventListener('popstate', handleUrlChange);
-    return () => window.removeEventListener('popstate', handleUrlChange);
+
+    wsClient.connect();
+
+    return () => {
+      window.removeEventListener('popstate', handleUrlChange);
+      wsClient.disconnect();
+    };
+  }, []);
+
+  // Mesh disabled (production default): the flag stops new registration,
+  // but a browser that registered the root-scope mesh worker under an
+  // earlier opted-in/pre-flag build stays controlled by it. Retire that
+  // registration on startup so the disabled build is actually isolated;
+  // already-controlled pages are replaced on their next navigation/reload.
+  useEffect(() => {
+    if (experimentalFeatures.mesh) return;
+    retireMeshServiceWorker().catch((err: unknown) => {
+      console.warn('[mesh] Failed to retire existing mesh service worker:', err);
+    });
   }, []);
 
   if (activePage === 'landing') {
     return (
-      <LandingPage
-        onLaunchApp={() => setActivePage('dashboard')}
-        onOpenDocs={() => setActivePage('docs')}
-      />
+      <>
+        {syncCacheBridge}
+        <LandingPage
+          onLaunchApp={() => setActivePage('dashboard')}
+          onOpenDocs={() => setActivePage('docs')}
+          onOpenDemo={handleNavigateDemo}
+        />
+      </>
     );
   }
 
   if (activePage === 'docs') {
     return (
-      <DocsPage
-        onBack={() => setActivePage('landing')}
-        onLaunchApp={() => setActivePage('dashboard')}
+      <>
+        {syncCacheBridge}
+        <DocsPage
+          onBack={() => setActivePage('landing')}
+          onLaunchApp={() => setActivePage('dashboard')}
+        />
+      </>
+    );
+  }
+
+  if (activePage === 'demo') {
+    return (
+      <PactsDemoMode
+        role={demoRole}
+        onSelectRole={handleNavigateDemo}
+        onExit={() => {
+          window.history.pushState({}, '', '/');
+          setActivePage('landing');
+        }}
       />
     );
   }
 
   return (
-    <>
+    <SentryErrorBoundary>
+      {syncCacheBridge}
       {/* Mobile Drawer Backdrop Overlay */}
       {isMobileMenuOpen && (
         <div className="mobile-backdrop" onClick={() => setIsMobileMenuOpen(false)} />
@@ -140,10 +451,10 @@ export default function App() {
             <span className="nav-section-label">Overview</span>
 
             <button
-              className={`nav-item ${activePage === 'dashboard' ? 'active' : ''}`}
+              className={`nav-item ${activePage === 'commitments' ? 'active' : ''}`}
               id="nav-dashboard"
               onClick={() => {
-                setActivePage('dashboard');
+                setActivePage('commitments');
                 setIsMobileMenuOpen(false);
               }}
             >
@@ -196,6 +507,7 @@ export default function App() {
             <button
               className={`nav-item ${activePage === 'create' ? 'active' : ''}`}
               id="nav-create"
+              aria-label="Create Commitment navigation"
               onClick={() => {
                 setActivePage('create');
                 setIsMobileMenuOpen(false);
@@ -342,7 +654,54 @@ export default function App() {
               Get Commitment
             </button>
 
+            <span className="nav-section-label">Design</span>
+
+            <button
+              className={`nav-item ${activePage === 'mobile-flows' ? 'active' : ''}`}
+              id="nav-mobile-flows"
+              onClick={() => {
+                setActivePage('mobile-flows');
+                setIsMobileMenuOpen(false);
+              }}
+            >
+              <span className="nav-icon">
+                <svg
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.6"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <rect x="4" y="1" width="8" height="14" rx="2" />
+                  <path d="M7 12.5h2" />
+                </svg>
+              </span>
+              Mobile Flows
+            </button>
+
             <span className="nav-section-label">System</span>
+
+            <button
+              className={`nav-item ${activePage === 'demo' ? 'active' : ''}`}
+              id="nav-demo"
+              onClick={() => handleNavigateDemo('buyer')}
+            >
+              <span className="nav-icon">
+                <svg
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.6"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <rect x="2" y="2.5" width="12" height="11" rx="2" />
+                  <path d="M6.5 5.5l4 2.5-4 2.5z" />
+                </svg>
+              </span>
+              Demo Mode
+            </button>
 
             <button
               className={`nav-item ${activePage === 'docs' ? 'active' : ''}`}
@@ -366,6 +725,30 @@ export default function App() {
                 </svg>
               </span>
               Docs
+            </button>
+
+            <button
+              className={`nav-item ${activePage === 'mesh' ? 'active' : ''}`}
+              id="nav-mesh"
+              onClick={() => {
+                setActivePage('mesh');
+                setIsMobileMenuOpen(false);
+              }}
+            >
+              <span className="nav-icon">
+                <svg
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.6"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <circle cx="8" cy="8" r="6" />
+                  <path d="M2 8h12M8 2a10 10 0 010 12M8 2a10 10 0 000 12" />
+                </svg>
+              </span>
+              BFT Mesh Network
             </button>
 
             <button
@@ -421,6 +804,7 @@ export default function App() {
               </span>
               Home
             </button>
+            <IndexerModeToggle />
             <div className="sidebar-network">
               <span className="network-dot"></span>
               <span className="network-name">Stellar Testnet</span>
@@ -471,13 +855,22 @@ export default function App() {
                               ? 'Get Commitment'
                               : activePage === 'initialize'
                                 ? 'Initialize'
-                                : 'Dashboard'}
+                                : activePage === 'mobile-flows'
+                                  ? 'Payment Pacts Flows'
+                              : activePage === 'mesh'
+                                ? 'BFT Mesh Network'
+                                : activePage === 'initialize'
+                                  ? 'Initialize'
+                                  : activePage === 'demo'
+                                    ? 'Demo Mode'
+                                    : 'Dashboard'}
               </span>
             </div>
             <div
               className="topbar-actions"
               style={{ display: 'flex', alignItems: 'center', gap: '12px' }}
             >
+              <ThemeToggle />
               <div className="search-bar">
                 <svg
                   viewBox="0 0 16 16"
@@ -573,6 +966,11 @@ export default function App() {
                 </div>
                 <div className="stat-change">Not fulfilled</div>
               </div>
+            </div>
+
+            {/* PACT-057: device authority, second-device enrollment, and recovery */}
+            <div style={{ marginBottom: '20px' }}>
+              <DeviceAuthorityPanel />
             </div>
 
             <div className="two-col">
@@ -792,7 +1190,9 @@ export default function App() {
                     { label: 'All', value: undefined as CommitmentStatus | undefined },
                     { label: 'Pending', value: 'Pending' as CommitmentStatus },
                     { label: 'Fulfilled', value: 'Fulfilled' as CommitmentStatus },
+                    { label: 'Late', value: 'Late' as CommitmentStatus },
                     { label: 'Breached', value: 'Breached' as CommitmentStatus },
+                    { label: 'Disputed', value: 'Disputed' as CommitmentStatus },
                   ].map((tab) => (
                     <button
                       key={tab.label}
@@ -818,6 +1218,7 @@ export default function App() {
               </div>
             </div>
             <div className="commitment-list" id="commitments-list-page">
+              <LocalIndexerNotice />
               {commitmentsQuery.isLoading && (
                 <div className="inline-alert info">Loading commitments...</div>
               )}
@@ -826,7 +1227,9 @@ export default function App() {
                   Failed to load commitments from the backend.
                 </div>
               )}
-              {commitmentsQuery.data?.map(renderCommitmentItem)}
+              {commitmentsQuery.data?.map((c) =>
+                renderCommitmentItem(c, wallet.address, wallet.provider),
+              )}
             </div>
           </section>
 
@@ -843,9 +1246,21 @@ export default function App() {
               </div>
             </div>
 
-            <CreateCommitmentWizard
-              onSubmit={(payload) => console.log('commitment payload', payload)}
-            />
+            <RemoteErrorBoundary remoteName="wizard">
+              <Suspense fallback={<RemoteFallback label="Create Commitment wizard" />}>
+                <CreateCommitmentWizard
+                  onSubmit={(payload) => console.log('commitment payload', payload)}
+                  onSuccess={(result) => {
+                    console.log('Transaction successful:', result);
+                    if (wallet.address) {
+                      handleNavigateReputation(wallet.address);
+                    } else {
+                      setActivePage('reputation');
+                    }
+                  }}
+                />
+              </Suspense>
+            </RemoteErrorBoundary>
           </section>
 
           {/* ──────────────────────────────────────────────
@@ -928,9 +1343,29 @@ export default function App() {
                     </div>
                   </div>
 
-                  <button className="btn btn-primary btn-full" id="btn-attest" onClick={() => {}}>
-                    <div className="spinner"></div>
-                    <span className="btn-text">Submit Attestation</span>
+                  <button
+                    className="btn btn-primary btn-full"
+                    id="btn-attest"
+                    onClick={() => {
+                      const idStr = (document.getElementById('attest-id') as HTMLInputElement)
+                        ?.value;
+                      const outcome = (
+                        document.getElementById('attest-outcome') as HTMLSelectElement
+                      )?.value;
+                      if (!idStr || !outcome) {
+                        alert('Please provide Commitment ID and Outcome');
+                        return;
+                      }
+                      handleGenericSubmit('Attest Commitment', () =>
+                        submitAttest(Number(idStr), outcome, wallet.address!, wallet.provider!),
+                      );
+                    }}
+                    disabled={isSubmitting}
+                  >
+                    {isSubmitting && <div className="spinner"></div>}
+                    <span className="btn-text">
+                      {isSubmitting ? 'Submitting...' : 'Submit Attestation'}
+                    </span>
                   </button>
                 </div>
               </div>
@@ -1048,24 +1483,55 @@ export default function App() {
                     </div>
                   </div>
 
+                  <div className="form-group">
+                    <label className="form-label" htmlFor="dispute-reason">
+                      Dispute Reason &amp; Evidence Reference
+                    </label>
+                    <textarea
+                      className="form-textarea"
+                      id="dispute-reason"
+                      rows={3}
+                      placeholder="Describe the disagreement or reference delivery evidence digest..."
+                    />
+                  </div>
+
                   <button
                     className="btn btn-destructive btn-full"
                     id="btn-dispute"
-                    onClick={() => {}}
+                    disabled={isSubmitting}
+                    onClick={() => {
+                      const idStr = (document.getElementById('dispute-id') as HTMLInputElement)
+                        ?.value;
+                      const reason = (
+                        document.getElementById('dispute-reason') as HTMLTextAreaElement
+                      )?.value;
+                      if (!idStr || !reason) {
+                        alert('Please provide Commitment ID and Reason');
+                        return;
+                      }
+                      handleGenericSubmit('Raise Dispute', () =>
+                        submitDispute(Number(idStr), reason, wallet.address!, wallet.provider!),
+                      );
+                    }}
                   >
-                    <svg
-                      viewBox="0 0 16 16"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="1.6"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    >
-                      <path d="M8 2L1 14h14L8 2z" />
-                      <path d="M8 6v4" />
-                    </svg>
-                    <div className="spinner"></div>
-                    <span className="btn-text">Raise Dispute</span>
+                    {isSubmitting ? (
+                      <div className="spinner"></div>
+                    ) : (
+                      <svg
+                        viewBox="0 0 16 16"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.6"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      >
+                        <path d="M8 2L1 14h14L8 2z" />
+                        <path d="M8 6v4" />
+                      </svg>
+                    )}
+                    <span className="btn-text">
+                      {isSubmitting ? 'Submitting...' : 'Raise Dispute'}
+                    </span>
                   </button>
                 </div>
               </div>
@@ -1127,6 +1593,15 @@ export default function App() {
                 </div>
               </div>
             </div>
+            <DisputeRefundJourneyPanel
+              viewerAddress={wallet.address}
+              onRaiseDispute={async (commitmentId, reason) => {
+                if (!wallet.address || !wallet.provider) {
+                  throw new Error('Connect a Stellar wallet to raise a dispute.');
+                }
+                await submitDispute(commitmentId, reason, wallet.address, wallet.provider);
+              }}
+            />
           </section>
 
           {/* ──────────────────────────────────────────────
@@ -1201,9 +1676,29 @@ export default function App() {
                     </select>
                   </div>
 
-                  <button className="btn btn-primary btn-full" id="btn-resolve" onClick={() => {}}>
-                    <div className="spinner"></div>
-                    <span className="btn-text">Submit Resolution</span>
+                  <button
+                    className="btn btn-primary btn-full"
+                    id="btn-resolve"
+                    disabled={isSubmitting}
+                    onClick={() => {
+                      const idStr = (document.getElementById('resolve-id') as HTMLInputElement)
+                        ?.value;
+                      const outcome = (
+                        document.getElementById('resolve-outcome') as HTMLSelectElement
+                      )?.value;
+                      if (!idStr || !outcome) {
+                        alert('Please provide Commitment ID and Outcome');
+                        return;
+                      }
+                      handleGenericSubmit('Resolve Dispute', () =>
+                        submitResolve(Number(idStr), outcome, wallet.address!, wallet.provider!),
+                      );
+                    }}
+                  >
+                    {isSubmitting && <div className="spinner"></div>}
+                    <span className="btn-text">
+                      {isSubmitting ? 'Submitting...' : 'Submit Resolution'}
+                    </span>
                   </button>
                 </div>
               </div>
@@ -1234,7 +1729,18 @@ export default function App() {
                     </div>
                   </div>
                   <div style={{ marginTop: '14px' }}>
-                    <button className="btn btn-secondary btn-full" onClick={() => {}}>
+                    <button
+                      className="btn btn-secondary btn-full"
+                      onClick={async () => {
+                        try {
+                          const arb = await fetchArbitrator();
+                          const el = document.getElementById('resolve-arbitrator') as HTMLInputElement | null;
+                          if (el) el.value = arb;
+                        } catch (err) {
+                          alert(err instanceof Error ? err.message : 'Failed to fetch arbitrator');
+                        }
+                      }}
+                    >
                       <svg
                         viewBox="0 0 16 16"
                         fill="none"
@@ -1252,6 +1758,27 @@ export default function App() {
                 </div>
               </div>
             </div>
+            <DisputeRefundJourneyPanel
+              commitmentStatus="Disputed"
+              viewerAddress={wallet.address}
+              resolverAddress={wallet.address ?? ''}
+              onResolveDispute={async (commitmentId, outcome) => {
+                if (!wallet.address || !wallet.provider) {
+                  throw new Error('Connect the designated resolver wallet to execute.');
+                }
+                await submitResolve(commitmentId, outcome, wallet.address, wallet.provider);
+              }}
+            />
+          </section>
+
+          {/* ──────────────────────────────────────────────
+         PAGE: Payment Pacts Mobile Flows (Design Reference)
+         ────────────────────────────────────────────── */}
+          <section
+            className={`page ${activePage === 'mobile-flows' ? 'active' : ''}`}
+            id="page-mobile-flows"
+          >
+            <PaymentPactFlows />
           </section>
 
           {/* ──────────────────────────────────────────────
@@ -1261,11 +1788,24 @@ export default function App() {
             className={`page ${activePage === 'reputation' ? 'active' : ''}`}
             id="page-reputation"
           >
-            <ReputationDashboard
-              initialAddress={reputationAddress}
-              onNavigateAddress={(addr) => handleNavigateReputation(addr)}
-              onLaunchCreate={() => setActivePage('create')}
-            />
+            <RemoteErrorBoundary remoteName="dashboard">
+              <Suspense fallback={<RemoteFallback label="Reputation Dashboard" />}>
+                <ReputationDashboard
+                  initialAddress={reputationAddress}
+                  onNavigateAddress={(addr) => handleNavigateReputation(addr)}
+                  onLaunchCreate={() => setActivePage('create')}
+                />
+              </Suspense>
+            </RemoteErrorBoundary>
+            {/* Experimental rollup (Issue #401): mounted only on this page and
+                only when explicitly enabled, so its engine interval never runs
+                during payment-shell startup. Disabled builds get an explicit
+                notice instead of the panel. */}
+            {activePage === 'reputation' && (
+              <ExperimentalFeatureGate feature="rollup" loadingLabel="Optimistic Rollup">
+                <RollupStatusPanel demoMode />
+              </ExperimentalFeatureGate>
+            )}
           </section>
 
           {/* ──────────────────────────────────────────────
@@ -1300,41 +1840,86 @@ export default function App() {
                         min="1"
                       />
                     </div>
+                    {lookupError && (
+                      <div
+                        style={{ color: '#dc2626', fontSize: '13px', marginBottom: '10px' }}
+                        role="alert"
+                      >
+                        {lookupError}
+                      </div>
+                    )}
                     <div style={{ display: 'flex', gap: '10px' }}>
-                      <button className="btn btn-secondary" onClick={() => {}}>
+                      <button
+                        className="btn btn-secondary"
+                        disabled={!lookupResult}
+                        title={
+                          lookupResult
+                            ? undefined
+                            : 'Fetch a commitment first to check whether it is overdue'
+                        }
+                        onClick={() => {
+                          if (!lookupResult) return;
+                          const overdue =
+                            lookupResult.status === 'Pending' &&
+                            lookupResult.due_at * 1000 < Date.now();
+                          alert(
+                            overdue
+                              ? `Commitment #${lookupResult.id} is overdue (due ${new Date(lookupResult.due_at * 1000).toLocaleString()}).`
+                              : `Commitment #${lookupResult.id} is not overdue.`,
+                          );
+                        }}
+                      >
                         Check Overdue
                       </button>
                       <button
                         className="btn btn-primary"
                         style={{ flex: '1' }}
                         id="btn-lookup"
-                        onClick={() => {}}
+                        disabled={lookupLoading}
+                        onClick={handleLookup}
                       >
-                        <div className="spinner"></div>
-                        <span className="btn-text">Fetch Commitment</span>
+                        {lookupLoading && <div className="spinner"></div>}
+                        <span className="btn-text">
+                          {lookupLoading ? 'Fetching...' : 'Fetch Commitment'}
+                        </span>
                       </button>
                     </div>
                   </div>
                 </div>
 
                 {/* Result */}
-                <div className="card" id="lookup-result-card" style={{ display: 'none' }}>
-                  <div className="card-header">
-                    <div className="card-title">Commitment Details</div>
-                    <span className="badge" id="lookup-status-badge"></span>
-                  </div>
-                  <div className="card-body" style={{ paddingTop: '14px' }}>
-                    <div className="detail-panel" id="lookup-details"></div>
-                    <div style={{ display: 'flex', gap: '10px', marginTop: '14px' }}>
-                      <button className="btn btn-secondary btn-sm" onClick={() => {}}>
-                        Attest This
-                      </button>
-                      <button className="btn btn-secondary btn-sm" onClick={() => {}}>
-                        Dispute This
-                      </button>
+                {lookupResult && (
+                  <div className="card" id="lookup-result-card">
+                    <div className="card-header">
+                      <div className="card-title">Commitment Details</div>
+                      <span className="badge" id="lookup-status-badge">
+                        {lookupResult.status}
+                      </span>
+                    </div>
+                    <div className="card-body" style={{ paddingTop: '14px' }}>
+                      <div className="detail-panel" id="lookup-details">
+                        <div>
+                          <strong>ID:</strong> #{lookupResult.id}
+                        </div>
+                        <div>
+                          <strong>Issuer:</strong> {lookupResult.issuer}
+                        </div>
+                        <div>
+                          <strong>Counterparty:</strong> {lookupResult.counterparty}
+                        </div>
+                        <div>
+                          <strong>Due:</strong>{' '}
+                          {new Date(lookupResult.due_at * 1000).toLocaleString()}
+                        </div>
+                        {lookupResult.outcome && (
+                          <div>
+                            <strong>Outcome:</strong> {lookupResult.outcome}
+                          </div>
+                        )}
+                      </div>
                     </div>
                   </div>
-                </div>
+                )}
               </div>
 
               {/* Sample IDs */}
@@ -1403,9 +1988,20 @@ export default function App() {
                     </div>
                   </div>
 
-                  <button className="btn btn-primary btn-full" id="btn-init" onClick={() => {}}>
-                    <div className="spinner"></div>
-                    <span className="btn-text">Initialize Contract</span>
+                  <button
+                    className="btn btn-primary btn-full"
+                    id="btn-init"
+                    disabled={isSubmitting}
+                    onClick={() => {
+                      handleGenericSubmit('Initialize Contract', () =>
+                        submitInitRegistry(wallet.address!, wallet.provider!),
+                      );
+                    }}
+                  >
+                    {isSubmitting && <div className="spinner"></div>}
+                    <span className="btn-text">
+                      {isSubmitting ? 'Initializing...' : 'Initialize Contract'}
+                    </span>
                   </button>
                 </div>
               </div>
@@ -1457,8 +2053,23 @@ export default function App() {
               </div>
             </div>
           </section>
+
+          {/* ──────────────────────────────────────────────
+               PAGE: BFT Mesh Network
+               ────────────────────────────────────────────── */}
+          <section className={`page ${activePage === 'mesh' ? 'active' : ''}`} id="page-mesh">
+            {/* Experimental mesh (Issue #401): mounted only when this page is
+                open and the feature is explicitly enabled, so its WebRTC
+                transport and service worker never start during payment-shell
+                startup. Disabled builds get an explicit notice instead. */}
+            {activePage === 'mesh' && (
+              <ExperimentalFeatureGate feature="mesh" loadingLabel="BFT Mesh Network">
+                <MeshNetworkMonitor />
+              </ExperimentalFeatureGate>
+            )}
+          </section>
         </main>
       </div>
-    </>
+    </SentryErrorBoundary>
   );
 }
